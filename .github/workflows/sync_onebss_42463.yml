@@ -11,9 +11,16 @@ on:
         description: "Kỳ hóa đơn HT (YYYYMM01, VD: 20261101)"
         required: true
         default: "20261101"
-  # Nếu muốn chạy tự động 6h00 sáng hàng ngày (23:00 UTC), bỏ dấu # ở 2 dòng dưới:
-   schedule:
-     - cron: "0 23 * * *"
+      sync_mode:
+        description: "Chế độ đồng bộ"
+        type: choice
+        required: true
+        default: "sync_tongno"
+        options:
+          - sync_tongno
+          - full_overwrite
+  schedule:
+    - cron: "0 23 * * *"
 
 jobs:
   sync:
@@ -37,4 +44,5 @@ jobs:
           GAS_API_SECRET: ${{ secrets.GAS_API_SECRET }}
           VKYHOADON: ${{ github.event.inputs.vkyhoadon || '20261101' }}
           VKYHOADON_HT: ${{ github.event.inputs.vkyhoadon_ht || '20261101' }}
+          SYNC_MODE: ${{ github.event.inputs.sync_mode || 'sync_tongno' }}
         run: python -u fetch_onebss_42463.py
