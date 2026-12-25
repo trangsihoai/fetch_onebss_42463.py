@@ -53,7 +53,7 @@ def get_onebss_token(max_retries: int = 2) -> str:
 
 
 def download_gridviewer_html(token: str) -> str:
-    print("=== [BƯỚC 2/4] Tải trọn vẹn báo cáo 42463 từ GridViewer.aspx ===")
+    print("=== [BƯỚC 2/4] Tải trọn vẹn báo cáo 42463 từ GridViewer.aspx ===", flush=True)
     t0 = time.time()
     session = requests.Session()
     ua = (
@@ -64,11 +64,12 @@ def download_gridviewer_html(token: str) -> str:
 
     # 2A. Khởi tạo phiên để lấy cookie ASP.NET_SessionId
     init_url = f"https://report-onebss.vnpt.vn/?baocao_id={BAOCAO_ID}&token={token}"
-    r_init = session.get(init_url, timeout=60)
+    print("Đang kết nối khởi tạo phiên (Init Session)...", flush=True)
+    r_init = session.get(init_url, timeout=(30, 60))
     r_init.raise_for_status()
-    print(f"[Init Session] HTTP {r_init.status_code} | Cookies: {list(session.cookies.keys())}")
+    print(f"[Init Session] HTTP {r_init.status_code} | Cookies: {list(session.cookies.keys())}", flush=True)
 
-    # 2B. Tải GridViewer.aspx (không giới hạn 50MB, timeout 10 phút)
+    # 2B. Tải GridViewer.aspx theo luồng (stream) để thấy tiến độ từng 10 MB
     params = {
         "baocao_id": BAOCAO_ID,
         "vphanvung_id": VPHANVUNG_ID,
@@ -79,7 +80,13 @@ def download_gridviewer_html(token: str) -> str:
         "vkyhoadon_ht_text": format_ky_text(VKYHOADON_HT),
     }
     grid_url = "https://report-onebss.vnpt.vn/GridViewer.aspx"
-    r_grid = session.get(
+    print("Đang gửi yêu cầu tải GridViewer.aspx (chờ server xuất dữ liệu)...", flush=True)
+
+    chunks = []
+    downloaded = 0
+    next_log_mb = 10
+
+    with session.get(
         grid_url,
         params=params,
         headers={
@@ -87,20 +94,29 @@ def download_gridviewer_html(token: str) -> str:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.6,en;q=0.5",
         },
-        timeout=600,
-    )
-    r_grid.raise_for_status()
-    r_grid.encoding = "utf-8"
-    html = r_grid.text
+        timeout=(30, 300),
+        stream=True,
+    ) as r_grid:
+        r_grid.raise_for_status()
+        print(f"[GridViewer] Server đã phản hồi HTTP {r_grid.status_code} sau {time.time() - t0:.1f}s. Bắt đầu tải dữ liệu...", flush=True)
+        for chunk in r_grid.iter_content(chunk_size=1024 * 1024):
+            if chunk:
+                chunks.append(chunk)
+                downloaded += len(chunk)
+                mb = downloaded / (1024 * 1024)
+                if mb >= next_log_mb:
+                    print(f"  -> Đã tải {mb:.1f} MB ({time.time() - t0:.1f}s)...", flush=True)
+                    next_log_mb += 10
 
-    size_mb = len(r_grid.content) / (1024 * 1024)
+    raw_bytes = b"".join(chunks)
+    html = raw_bytes.decode("utf-8", errors="replace")
+    size_mb = len(raw_bytes) / (1024 * 1024)
     has_end_html = "</html>" in html[-500:].lower()
     print(
-        f"[GridViewer] HTTP {r_grid.status_code} | Dung lượng thực: {size_mb:.2f} MB | "
-        f"Thời gian: {time.time() - t0:.1f}s | Đủ file (</html>): {has_end_html}"
+        f"[GridViewer] Tải xong {size_mb:.2f} MB trong {time.time() - t0:.1f}s | Đủ file (</html>): {has_end_html}",
+        flush=True,
     )
     return html
-
 
 def parse_and_filter_rows(html: str) -> list:
     print("=== [BƯỚC 3/4] Lọc dữ liệu VNPT Thốt Nốt & TONGPS > 0 ===")
