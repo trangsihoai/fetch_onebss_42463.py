@@ -20,6 +20,10 @@ FILTER_DON_VI = "VNPT Thốt Nốt"
 COL_DON_VI_INDEX = 0
 COL_TONGPS_INDEX = 10
 NUM_COLUMNS = 30
+COL_THANHTOAN_ID_INDEX = 1   # Cột B
+COL_THUEBAO_ID_INDEX = 20    # Cột U
+COL_TONGNO_INDEX = 23        # Cột X
+SYNC_MODE = os.environ.get("SYNC_MODE", "sync_tongno").strip()  # 'sync_tongno' hoặc 'full_overwrite'
 CHUNK_SIZE = 3000  # Số dòng gửi mỗi lần về Google Sheet
 
 
@@ -190,8 +194,50 @@ def parse_and_filter_rows(html: str) -> list:
     return filtered_rows
 
 
+def norm_id(val) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    s = str(val).strip()
+    return s[:-2] if s.endswith(".0") else s
+
+
 def push_to_google_sheet(rows: list):
-    print(f"=== [BƯỚC 4/4] Đẩy {len(rows)} dòng về Google Sheet (mỗi đợt {CHUNK_SIZE} dòng) ===")
+    if SYNC_MODE == "sync_tongno":
+        print(f"=== [BƯỚC 4/4] So sánh & cập nhật cột TONGNO (cột X) cho {len(rows)} dòng ===", flush=True)
+        tongno_map = {}
+        for row in rows:
+            if len(row) > COL_TONGNO_INDEX:
+                key = f"{norm_id(row[COL_THANHTOAN_ID_INDEX])}|{norm_id(row[COL_THUEBAO_ID_INDEX])}"
+                raw_no = row[COL_TONGNO_INDEX]
+                try:
+                    val_no = float(str(raw_no).replace(",", "").strip()) if raw_no not in (None, "") else 0.0
+                except ValueError:
+                    val_no = 0.0
+                tongno_map[key] = int(val_no) if val_no.is_integer() else val_no
+
+        payload = {
+            "secret": GAS_API_SECRET,
+            "action": "sync_tongno",
+            "tongNoMap": tongno_map,
+        }
+        resp = requests.post(GAS_WEBAPP_URL, json=payload, timeout=180)
+        resp.raise_for_status()
+        res_json = resp.json()
+        if not res_json.get("ok"):
+            raise RuntimeError(f"Lỗi cập nhật TONGNO: {res_json}")
+        print(
+            f"  -> KẾT QUẢ CẬP NHẬT TONGNO: "
+            f"Đã đổi: {res_json.get('updated')} dòng | "
+            f"Giữ nguyên: {res_json.get('unchanged')} dòng | "
+            f"Không thấy trong báo cáo mới: {res_json.get('notFound')} dòng",
+            flush=True,
+        )
+        return
+
+    # Chế độ full_overwrite (dùng khi sang kỳ hóa đơn mới)
+    print(f"=== [BƯỚC 4/4] Ghi đè toàn bộ {len(rows)} dòng (mỗi đợt {CHUNK_SIZE} dòng) ===", flush=True)
     if not rows:
         resp = requests.post(
             GAS_WEBAPP_URL,
@@ -199,7 +245,7 @@ def push_to_google_sheet(rows: list):
             timeout=120,
         )
         resp.raise_for_status()
-        print("Không có dòng nào đạt điều kiện. Đã xóa dữ liệu cũ.")
+        print("Không có dòng nào đạt điều kiện. Đã xóa dữ liệu cũ.", flush=True)
         return
 
     total_chunks = (len(rows) + CHUNK_SIZE - 1) // CHUNK_SIZE
@@ -208,7 +254,7 @@ def push_to_google_sheet(rows: list):
         chunk_idx = i // CHUNK_SIZE + 1
         payload = {
             "secret": GAS_API_SECRET,
-            "clearFirst": (i == 0),  # Chỉ xóa dữ liệu cũ ở đợt 1
+            "clearFirst": (i == 0),
             "rows": chunk,
         }
         resp = requests.post(GAS_WEBAPP_URL, json=payload, timeout=180)
@@ -218,9 +264,9 @@ def push_to_google_sheet(rows: list):
             raise RuntimeError(f"Lỗi ghi đợt {chunk_idx}/{total_chunks}: {res_json}")
         print(
             f"  -> Đợt {chunk_idx}/{total_chunks}: đã ghi {res_json.get('written')} dòng "
-            f"(Tổng hiện tại trên Sheet: {res_json.get('totalRowsNow')})"
+            f"(Tổng hiện tại trên Sheet: {res_json.get('totalRowsNow')})",
+            flush=True,
         )
-
 
 def main():
     token = get_onebss_token()
