@@ -23,6 +23,7 @@ NUM_COLUMNS = 30
 COL_THANHTOAN_ID_INDEX = 1   # Cột B
 COL_THUEBAO_ID_INDEX = 20    # Cột U
 COL_TONGNO_INDEX = 23        # Cột X
+COL_TEN_NV_TC_INDEX = 26     # Cột AA
 SYNC_MODE = os.environ.get("SYNC_MODE", "sync_tongno").strip()  # 'sync_tongno' hoặc 'full_overwrite'
 CHUNK_SIZE = 3000  # Số dòng gửi mỗi lần về Google Sheet
 
@@ -205,37 +206,45 @@ def norm_id(val) -> str:
 
 def push_to_google_sheet(rows: list):
     if SYNC_MODE == "sync_tongno":
-        print(f"=== [BƯỚC 4/4] So sánh & cập nhật cột TONGNO (cột X) cho {len(rows)} dòng ===", flush=True)
-        tongno_map = {}
+        print(f"=== [BƯỚC 4/4] So sánh & cập nhật TONGNO (cột X) và TEN_NV_TC (cột AA) cho {len(rows)} dòng ===", flush=True)
+        sync_map = {}
         for row in rows:
-            if len(row) > COL_TONGNO_INDEX:
+            if len(row) > COL_TEN_NV_TC_INDEX:
                 key = f"{norm_id(row[COL_THANHTOAN_ID_INDEX])}|{norm_id(row[COL_THUEBAO_ID_INDEX])}"
                 raw_no = row[COL_TONGNO_INDEX]
                 try:
                     val_no = float(str(raw_no).replace(",", "").strip()) if raw_no not in (None, "") else 0.0
                 except ValueError:
                     val_no = 0.0
-                tongno_map[key] = int(val_no) if val_no.is_integer() else val_no
+                val_no = int(val_no) if val_no.is_integer() else val_no
+                val_nv = str(row[COL_TEN_NV_TC_INDEX] or "").strip()
+                sync_map[key] = [val_no, val_nv]
 
         payload = {
             "secret": GAS_API_SECRET,
             "action": "sync_tongno",
-            "tongNoMap": tongno_map,
+            "syncMap": sync_map,
         }
         resp = requests.post(GAS_WEBAPP_URL, json=payload, timeout=180)
         resp.raise_for_status()
-        res_json = resp.json()
+        try:
+            res_json = resp.json()
+        except ValueError:
+            raise RuntimeError(
+                f"Apps Script không trả về JSON (HTTP {resp.status_code}). "
+                f"Nội dung phản hồi: {resp.text[:500]}"
+            )
         if not res_json.get("ok"):
-            raise RuntimeError(f"Lỗi cập nhật TONGNO: {res_json}")
+            raise RuntimeError(f"Lỗi cập nhật: {res_json}")
         print(
-            f"  -> KẾT QUẢ CẬP NHẬT TONGNO: "
-            f"Đã đổi: {res_json.get('updated')} dòng | "
+            f"  -> KẾT QUẢ CẬP NHẬT: "
+            f"Đổi TONGNO: {res_json.get('updatedNo')} dòng | "
+            f"Đổi NV (cột AA): {res_json.get('updatedNv')} dòng | "
             f"Giữ nguyên: {res_json.get('unchanged')} dòng | "
             f"Không thấy trong báo cáo mới: {res_json.get('notFound')} dòng",
             flush=True,
         )
         return
-
     # Chế độ full_overwrite (dùng khi sang kỳ hóa đơn mới)
     print(f"=== [BƯỚC 4/4] Ghi đè toàn bộ {len(rows)} dòng (mỗi đợt {CHUNK_SIZE} dòng) ===", flush=True)
     if not rows:
