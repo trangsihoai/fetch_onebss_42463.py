@@ -12,8 +12,8 @@ on:
         required: true
         default: "20261101"
   # Nếu muốn chạy tự động 6h00 sáng hàng ngày (23:00 UTC), bỏ dấu # ở 2 dòng dưới:
-  # schedule:
-  #   - cron: "0 23 * * *"
+   schedule:
+     - cron: "0 23 * * *"
 
 jobs:
   sync:
