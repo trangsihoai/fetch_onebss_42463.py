@@ -31,20 +31,25 @@ def format_ky_text(ky_str: str) -> str:
     return f"{mm}/{yyyy} - Chu ky {ck}"
 
 
-def get_onebss_token() -> str:
-    print("=== [BƯỚC 1/4] Gọi Apps Script đăng nhập OneBSS & lấy OTP ===")
-    t0 = time.time()
-    resp = requests.get(
-        GAS_WEBAPP_URL,
-        params={"action": "get_token", "secret": GAS_API_SECRET},
-        timeout=300,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    if not data.get("ok") or not data.get("token"):
-        raise RuntimeError(f"Không lấy được token từ Apps Script: {data}")
-    print(f"Đã lấy Access Token thành công trong {time.time() - t0:.1f}s.")
-    return data["token"].strip()
+def get_onebss_token(max_retries: int = 2) -> str:
+    for attempt in range(1, max_retries + 1):
+        print(f"=== [BƯỚC 1/4] Gọi Apps Script đăng nhập OneBSS & lấy OTP (Lần {attempt}/{max_retries}) ===")
+        t0 = time.time()
+        resp = requests.get(
+            GAS_WEBAPP_URL,
+            params={"action": "get_token", "secret": GAS_API_SECRET},
+            timeout=300,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("ok") and data.get("token"):
+            print(f"Đã lấy Access Token thành công trong {time.time() - t0:.1f}s.")
+            return data["token"].strip()
+        print(f"Cảnh báo lần {attempt}: {data.get('error')}")
+        if attempt < max_retries:
+            print("Đợi 10 giây rồi thử xin lại OTP mới...")
+            time.sleep(10)
+    raise RuntimeError(f"Không lấy được token từ Apps Script sau {max_retries} lần thử.")
 
 
 def download_gridviewer_html(token: str) -> str:
