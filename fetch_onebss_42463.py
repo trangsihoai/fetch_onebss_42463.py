@@ -35,6 +35,12 @@ def norm_id(val) -> str:
 
 def send_telegram_alert(error_msg: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print(
+            f"[Telegram] Bỏ qua gửi cảnh báo do thiếu secret "
+            f"(TOKEN={'có' if TELEGRAM_BOT_TOKEN else 'TRỐNG'}, "
+            f"CHAT_ID={'có' if TELEGRAM_CHAT_ID else 'TRỐNG'}).",
+            flush=True,
+        )
         return
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
@@ -49,7 +55,7 @@ def send_telegram_alert(error_msg: str):
         text += f"\n🔗 <a href='{run_url}'>Xem chi tiết log trên GitHub Actions</a>"
 
     try:
-        requests.post(
+        r = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
             json={
                 "chat_id": TELEGRAM_CHAT_ID,
@@ -59,9 +65,12 @@ def send_telegram_alert(error_msg: str):
             },
             timeout=15,
         )
+        if r.status_code != 200:
+            print(f"[Telegram] Gửi thất bại (HTTP {r.status_code}): {r.text[:300]}", flush=True)
+        else:
+            print("[Telegram] Đã gửi cảnh báo lỗi thành công.", flush=True)
     except Exception as ex:
-        print(f"Không gửi được cảnh báo Telegram: {ex}", flush=True)
-
+        print(f"[Telegram] Không gửi được cảnh báo: {ex}", flush=True)
 
 def get_onebss_token(max_retries: int = 2) -> str:
     for attempt in range(1, max_retries + 1):
@@ -82,13 +91,13 @@ def get_onebss_token(max_retries: int = 2) -> str:
             print(f"Đã lấy Access Token thành công trong {time.time() - t0:.1f}s.", flush=True)
             return data["token"]
 
-        err = data.get("error", "Không rõ lỗi")
-        print(f"Cảnh báo lần {attempt}: {err}", flush=True)
+        last_err = data.get("error", "Không rõ lỗi")
+        print(f"Cảnh báo lần {attempt}: {last_err}", flush=True)
         if attempt < max_retries:
-            print("Đợi 10 giây rồi thử xin lại OTP mới...", flush=True)
-            time.sleep(10)
+            print("Đợi 60 giây rồi thử xin lại OTP mới...", flush=True)
+            time.sleep(60)
 
-    raise RuntimeError(f"Không lấy được token từ Apps Script sau {max_retries} lần thử.")
+    raise RuntimeError(f"Không lấy được token từ Apps Script sau {max_retries} lần thử. Lỗi cuối: {last_err}")
 
 
 def download_report_42463(token: str) -> str:
