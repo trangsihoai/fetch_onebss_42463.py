@@ -7,8 +7,6 @@ import requests
 # ================= CẤU HÌNH TỪ GITHUB SECRETS / ENV =================
 GAS_WEBAPP_URL = os.environ.get("GAS_WEBAPP_URL", "").strip()
 GAS_API_SECRET = os.environ.get("GAS_API_SECRET", "").strip()
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 VKYHOADON = os.environ.get("VKYHOADON", "20261101").strip()
 VKYHOADON_HT = os.environ.get("VKYHOADON_HT", "20261101").strip()
@@ -44,50 +42,6 @@ def format_ky_text(ky: str) -> str:
     if len(s) >= 8 and s[:8].isdigit():
         return f"{s[4:6]}/{s[:4]} - Chu ky {s[6:8]}"
     return s
-
-
-def send_telegram_alert(error_msg: str, max_retries: int = 3):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print(
-            f"[Telegram] Bỏ qua gửi cảnh báo do thiếu secret "
-            f"(TOKEN={'có' if TELEGRAM_BOT_TOKEN else 'TRỐNG'}, "
-            f"CHAT_ID={'có' if TELEGRAM_CHAT_ID else 'TRỐNG'}).",
-            flush=True,
-        )
-        return
-
-    repo = os.environ.get("GITHUB_REPOSITORY", "")
-    run_id = os.environ.get("GITHUB_RUN_ID", "")
-    run_url = f"https://github.com/{repo}/actions/runs/{run_id}" if (repo and run_id) else ""
-
-    safe_err = re.sub(r"token=[^&\s\"']+", "token=***", str(error_msg))
-    text = (
-        f"🚨 <b>LỖI ĐỒNG BỘ CƯỚC ONEBSS ({BAOCAO_ID})</b>\n"
-        f"• Chế độ: <code>{SYNC_MODE}</code> | Kỳ: <code>{VKYHOADON}</code>\n"
-        f"• Chi tiết lỗi:\n<pre>{html.escape(safe_err[:1500])}</pre>"
-    )
-    if run_url:
-        text += f"\n🔗 <a href='{run_url}'>Xem chi tiết log trên GitHub Actions</a>"
-
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-
-    for attempt in range(1, max_retries + 1):
-        try:
-            r = requests.post(url, json=payload, timeout=15)
-            if r.status_code == 200:
-                print("[Telegram] Đã gửi cảnh báo lỗi thành công.", flush=True)
-                return
-            print(f"[Telegram] Lần {attempt}/{max_retries} thất bại (HTTP {r.status_code}): {r.text[:300]}", flush=True)
-        except requests.RequestException as ex:
-            print(f"[Telegram] Lần {attempt}/{max_retries} lỗi kết nối: {ex}", flush=True)
-        if attempt < max_retries:
-            time.sleep(2 * attempt)
 
 
 def get_onebss_token(max_retries: int = 2) -> str:
@@ -334,8 +288,4 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as e:
-        send_telegram_alert(str(e))
-        raise
+    main()
