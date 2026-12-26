@@ -19,8 +19,8 @@ on:
         options:
           - sync_tongno
           - full_overwrite
-  schedule:
-    - cron: "0 23 * * *"
+  #schedule:
+  #- cron: "0 23 * * *"
 concurrency:
   group: sync-onebss-42463
   cancel-in-progress: false
