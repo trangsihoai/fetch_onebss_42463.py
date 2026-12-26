@@ -19,11 +19,14 @@ on:
         options:
           - sync_tongno
           - full_overwrite
-  #schedule:
-  #- cron: "0 23 * * *"
+  # Đã tắt schedule trên GitHub để dùng Trigger 6h00 sáng bên Google Apps Script cho chuẩn giờ
+  # schedule:
+  #   - cron: "0 23 * * *"
+
 concurrency:
   group: sync-onebss-42463
   cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -44,6 +47,8 @@ jobs:
         env:
           GAS_WEBAPP_URL: ${{ secrets.GAS_WEBAPP_URL }}
           GAS_API_SECRET: ${{ secrets.GAS_API_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           VKYHOADON: ${{ github.event.inputs.vkyhoadon || '20261101' }}
           VKYHOADON_HT: ${{ github.event.inputs.vkyhoadon_ht || '20261101' }}
           SYNC_MODE: ${{ github.event.inputs.sync_mode || 'sync_tongno' }}
