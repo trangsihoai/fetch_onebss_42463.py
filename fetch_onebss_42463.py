@@ -1,7 +1,7 @@
 import os
 import re
+import json
 import time
-import html
 import unicodedata
 import requests
 
@@ -19,11 +19,12 @@ VPHANVUNG_ID = "13"
 VPHANVUNG_TEXT = "Tp Cần Thơ"
 
 # Vị trí cột (0-based) trong báo cáo 42463
-COL_THANHTOAN_ID_INDEX = 1   # Cột B
-COL_TONGPS_INDEX = 10        # Cột K
-COL_THUEBAO_ID_INDEX = 20    # Cột U
-COL_TONGNO_INDEX = 23        # Cột X
-COL_TEN_NV_TC_INDEX = 26     # Cột AA
+COL_DONVI_INDEX = 0          # Cột A (Đơn vị: 'VNPT Thốt Nốt')
+COL_THANHTOAN_ID_INDEX = 1   # Cột B (THANHTOAN_ID)
+COL_TONGPS_INDEX = 10        # Cột K (TONGPS)
+COL_THUEBAO_ID_INDEX = 20    # Cột U (THUEBAO_ID)
+COL_TONGNO_INDEX = 23        # Cột X (TONGNO)
+COL_TEN_NV_TC_INDEX = 26     # Cột AA (TEN_NV_TC)
 
 CHUNK_SIZE = 2000
 
@@ -31,15 +32,23 @@ CHUNK_SIZE = 2000
 def norm_id(val) -> str:
     if val is None:
         return ""
+    if isinstance(val, bool):
+        return str(val)
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return str(int(val)) if val.is_integer() else str(val)
     s = str(val).strip()
-    if s.endswith(".0"):
+    if s.endswith(".0") and s[:-2].lstrip("-").isdigit():
         s = s[:-2]
     return s
 
 
-def norm_text(s: str) -> str:
+def norm_text(s) -> str:
     """Chuẩn hóa bỏ dấu, bỏ khoảng trắng thừa/NBSP, chuyển chữ thường để so khớp an toàn."""
-    s = unicodedata.normalize("NFD", s)
+    if s is None:
+        return ""
+    s = unicodedata.normalize("NFD", str(s))
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
     s = s.replace("đ", "d").replace("Đ", "D")
     return re.sub(r"\s+", " ", s).strip().lower()
@@ -99,7 +108,7 @@ def get_onebss_token(max_retries: int = 2) -> str:
         resp = requests.get(
             GAS_WEBAPP_URL,
             params={"action": "get_token", "secret": GAS_API_SECRET},
-            timeout=300,
+            timeout=180,
         )
         resp.raise_for_status()
         try:
@@ -168,12 +177,9 @@ def download_report_42463(token: str, max_retries: int = 2) -> str:
             with session.get(grid_url, params=params, stream=True, timeout=(30, 600)) as r:
                 r.raise_for_status()
                 content_type = r.headers.get("Content-Type", "")
-                content_encoding = r.headers.get("Content-Encoding", "")
-                content_length = r.headers.get("Content-Length", "")
                 print(
                     f"[GridViewer] HTTP {r.status_code} sau {time.time() - t0:.1f}s | "
-                    f"Content-Type: {content_type} | Content-Encoding: {content_encoding} | "
-                    f"Content-Length: {content_length} | URL: {mask_sensitive(r.url)}",
+                    f"Content-Type: {content_type} | Content-Length: {r.headers.get('Content-Length', '')}",
                     flush=True,
                 )
                 for chunk in r.iter_content(chunk_size=1024 * 256):
@@ -213,120 +219,187 @@ def download_report_42463(token: str, max_retries: int = 2) -> str:
                 raise
 
 
-def print_diagnostics(html_text: str, total_tr: int, sample_trs: list, sample_col0: list):
-    print("=== [CHẨN ĐOÁN CẤU TRÚC FILE HTML TẢI VỀ] ===", flush=True)
-    low = html_text.lower()
-    keywords = [
-        "<tr", "</tr>", "<td", "</td>", "<script", "&lt;tr",
-        "__viewstate", "vnpt", "thốt", "thot", "&#7889;", "&#7888;",
-        "&#x1ed1;", "&ocirc;", "cần thơ", "can tho", "tongps", "ten_nv_tc",
-    ]
-    counts = {k: low.count(k) for k in keywords}
-    print(f"• Độ dài HTML: {len(html_text):,} ký tự | Số <tr>...</tr> khớp regex: {total_tr}", flush=True)
-    print(f"• Tần suất từ khóa: {counts}", flush=True)
+def extract_extjs_columns(html_text: str) -> list[str]:
+    """Lấy danh sách tên cột (dataIndex) từ phần khai báo lưới ExtJS ở đầu file."""
+    head = html_text[:300000]
+    cols = re.findall(r"dataIndex\s*:\s*['\"]([^'\"]+)['\"]", head)
+    if cols:
+        return cols
+    m_fields = re.search(r"\bfields\s*:\s*\[([^\]]+)\]", head)
+    if m_fields:
+        return re.findall(r"['\"]([^'\"]+)['\"]", m_fields.group(1))
+    return []
 
-    head_snip = mask_sensitive(re.sub(r"\s+", " ", html_text[:500]).strip())
-    tail_snip = mask_sensitive(re.sub(r"\s+", " ", html_text[-500:]).strip())
-    print(f"• 500 ký tự đầu: {head_snip}", flush=True)
-    print(f"• 500 ký tự cuối: {tail_snip}", flush=True)
 
-    for probe in ["thốt", "thot", "&#7889;", "&#7888;", "&#x1ed1;", "tongps", "ten_nv_tc"]:
-        idx = low.find(probe)
-        if idx != -1:
-            start = max(0, idx - 120)
-            end = min(len(html_text), idx + 220)
-            around = mask_sensitive(re.sub(r"\s+", " ", html_text[start:end]).strip())
-            print(f"• Vị trí đầu tiên '{probe}' (@{idx}): {around}", flush=True)
+def locate_data_array_starts(html_text: str) -> list[int]:
+    """Tìm vị trí ký tự '[' mở đầu mảng 2 chiều chứa dữ liệu báo cáo trong ExtJS."""
+    candidates = []
+    seen = set()
 
-    if sample_trs:
-        for i, s in enumerate(sample_trs, 1):
-            print(f"• Mẫu <tr> #{i}: {mask_sensitive(s[:260])}", flush=True)
-    if sample_col0:
-        print(f"• Mẫu giá trị cột 0 (tối đa 15 đơn vị): {sample_col0}", flush=True)
-    print("=== [HẾT CHẨN ĐOÁN] ===", flush=True)
+    def add(idx: int):
+        if idx >= 0 and idx not in seen:
+            seen.add(idx)
+            candidates.append(idx)
+
+    # Ưu tiên quét 500 KB đầu (nhanh tức thì), nếu không có mới quét toàn bộ
+    for scope in (html_text[:500000], html_text):
+        for m in re.finditer(r"(?:\bdata\s*:|=|\bloadData\s*\()\s*(\[\s*\[)", scope, re.IGNORECASE):
+            add(m.start(1))
+        for m in re.finditer(r"\[\s*\[\s*(?:\"|null|-?\d)", scope):
+            add(m.start(0))
+        if candidates:
+            break
+
+    return candidates
+
+
+def iter_rows_from_2d_array(html_text: str, start_idx: int):
+    """Đọc luồng từng dòng [...] bằng JSONDecoder.raw_decode để tiết kiệm RAM."""
+    n = len(html_text)
+    i = start_idx + 1  # bỏ qua '[' ngoài cùng
+    decoder = json.JSONDecoder(strict=False)
+    ws = " \t\r\n,"
+    while i < n:
+        ch = html_text[i]
+        if ch in ws:
+            i += 1
+            continue
+        if ch == "]":
+            break
+        if ch == "[":
+            row, end_i = decoder.raw_decode(html_text, i)
+            yield row
+            i = end_i
+        else:
+            snippet = mask_sensitive(re.sub(r"\s+", " ", html_text[i : i + 120]))
+            raise ValueError(f"Ký tự không mong đợi khi đọc mảng dữ liệu @{i}: {snippet}")
+
+
+def parse_to_float(val) -> float:
+    if val is None or val == "":
+        return 0.0
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    s = str(val).replace(",", "").strip()
+    return float(s) if s else 0.0
 
 
 def parse_and_filter(html_text: str) -> list:
-    print("=== [BƯỚC 3/4] Lọc dữ liệu VNPT Thốt Nốt & TONGPS > 0 ===", flush=True)
+    print("=== [BƯỚC 3/4] Đọc mảng dữ liệu ExtJS & lọc VNPT Thốt Nốt (TONGPS > 0) ===", flush=True)
     t0 = time.time()
-    tr_pattern = re.compile(r"<tr[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
-    td_pattern = re.compile(r"<td[^>]*>(.*?)</td>", re.IGNORECASE | re.DOTALL)
-    tag_strip = re.compile(r"<[^>]+>")
 
-    total_tr = 0
+    col_names = extract_extjs_columns(html_text)
+    if col_names:
+        mapped = ", ".join(f"{idx}:{name}" for idx, name in enumerate(col_names))
+        print(f"[Cấu trúc cột] Tìm thấy {len(col_names)} cột dataIndex: {mapped}", flush=True)
+        for label, idx in [
+            ("THANHTOAN_ID", COL_THANHTOAN_ID_INDEX),
+            ("TONGPS", COL_TONGPS_INDEX),
+            ("THUEBAO_ID", COL_THUEBAO_ID_INDEX),
+            ("TONGNO", COL_TONGNO_INDEX),
+            ("TEN_NV_TC", COL_TEN_NV_TC_INDEX),
+        ]:
+            if idx < len(col_names):
+                actual = col_names[idx]
+                if label.lower() not in actual.lower():
+                    print(
+                        f"  [Cảnh báo cột] Vị trí {idx} trên báo cáo là '{actual}' (cấu hình đang dùng cho {label}).",
+                        flush=True,
+                    )
+
+    candidates = locate_data_array_starts(html_text)
+    decoder = json.JSONDecoder(strict=False)
+    selected_start = -1
+    first_row = None
+
+    for start_idx in candidates:
+        j = start_idx + 1
+        while j < len(html_text) and html_text[j] in " \t\r\n":
+            j += 1
+        if j >= len(html_text) or html_text[j] != "[":
+            continue
+        try:
+            peek_row, _ = decoder.raw_decode(html_text, j)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(peek_row, list) and len(peek_row) > COL_TEN_NV_TC_INDEX:
+            selected_start = start_idx
+            first_row = peek_row
+            break
+
+    if selected_start == -1:
+        snippet_idx = html_text.find("storeBAOCAO")
+        around = ""
+        if snippet_idx != -1:
+            around = mask_sensitive(re.sub(r"\s+", " ", html_text[max(0, snippet_idx - 100) : snippet_idx + 300]))
+        raise RuntimeError(
+            f"Không tìm thấy mảng dữ liệu 2 chiều hợp lệ (> {COL_TEN_NV_TC_INDEX} cột) trong HTML. "
+            f"Ứng viên đã kiểm tra: {candidates[:10]} | Quanh 'storeBAOCAO': {around}"
+        )
+
+    print(
+        f"[ExtJS Store] Đã định vị mảng dữ liệu tại @{selected_start} ({len(first_row)} cột/dòng). Đang lọc...",
+        flush=True,
+    )
+
+    total_rows = 0
     total_thotnot = 0
     passed_rows = []
     skipped_zero = 0
     parse_err = 0
+    sample_units = set()
+    non_null_tongno = 0
 
-    sample_trs = []
-    sample_col0_seen = set()
-    sample_col0 = []
-
-    for tr_match in tr_pattern.finditer(html_text):
-        total_tr += 1
-        tr_html = tr_match.group(1)
-
-        if len(sample_trs) < 3:
-            sample_trs.append(re.sub(r"\s+", " ", html.unescape(tag_strip.sub(" ", tr_html))).strip())
-
-        tr_low = tr_html.lower()
-        maybe_thotnot = (
-            "thốt" in tr_low
-            or "thot" in tr_low
-            or "o\u0302" in tr_low
-            or "&#7889;" in tr_low
-            or "&#7888;" in tr_low
-            or "&#x1ed1;" in tr_low
-            or "&#x1ed0;" in tr_low
-            or "&ocirc;" in tr_low
-        )
-        if not maybe_thotnot:
-            if len(sample_col0) < 15 and total_tr <= 5000:
-                tds = td_pattern.findall(tr_html)
-                if len(tds) > COL_TEN_NV_TC_INDEX:
-                    c0 = html.unescape(tag_strip.sub("", tds[0])).replace("\xa0", " ").strip()
-                    if c0 and c0 not in sample_col0_seen:
-                        sample_col0_seen.add(c0)
-                        sample_col0.append(c0)
-            continue
-
-        row_norm = norm_text(html.unescape(tag_strip.sub(" ", tr_html)))
-        if "vnpt thot not" not in row_norm:
-            continue
-        total_thotnot += 1
-
-        cells = [
-            html.unescape(tag_strip.sub("", td)).replace("\xa0", " ").strip()
-            for td in td_pattern.findall(tr_html)
-        ]
-        if len(cells) <= COL_TEN_NV_TC_INDEX:
+    for row in iter_rows_from_2d_array(html_text, selected_start):
+        total_rows += 1
+        if not isinstance(row, list) or len(row) <= COL_TEN_NV_TC_INDEX:
             parse_err += 1
             continue
 
+        unit_raw = "" if row[COL_DONVI_INDEX] is None else str(row[COL_DONVI_INDEX]).strip()
+        if len(sample_units) < 20 and unit_raw:
+            sample_units.add(unit_raw)
+
+        # Chỉ lọc chính xác theo cột 0 (Đơn vị), tránh dính địa chỉ có chữ "Thốt Lốt"/"Thốt Nốt"
+        if norm_text(unit_raw) != "vnpt thot not":
+            continue
+        total_thotnot += 1
+
         try:
-            tongps_str = cells[COL_TONGPS_INDEX].replace(",", "").strip()
-            tongps_val = float(tongps_str) if tongps_str else 0.0
-        except ValueError:
+            tongps_val = parse_to_float(row[COL_TONGPS_INDEX])
+        except (ValueError, TypeError):
             parse_err += 1
             continue
 
         if tongps_val > 0:
-            passed_rows.append(cells)
+            if row[COL_TONGNO_INDEX] not in (None, ""):
+                non_null_tongno += 1
+            passed_rows.append(["" if v is None else v for v in row])
         else:
             skipped_zero += 1
 
     print(
-        f"[THỐNG KÊ] Tổng <tr>: {total_tr} | Tổng dòng 'VNPT Thốt Nốt': {total_thotnot} | "
-        f"Đạt (TONGPS > 0): {len(passed_rows)} | Loại (TONGPS <= 0): {skipped_zero} | "
-        f"Lỗi parse: {parse_err} | Thời gian lọc: {time.time() - t0:.2f}s",
+        f"[THỐNG KÊ] Tổng dòng báo cáo: {total_rows} | Tổng dòng 'VNPT Thốt Nốt': {total_thotnot} | "
+        f"Đạt (TONGPS > 0): {len(passed_rows)} (có TONGNO khác trống: {non_null_tongno}) | "
+        f"Loại (TONGPS <= 0): {skipped_zero} | Lỗi parse: {parse_err} | "
+        f"Thời gian lọc: {time.time() - t0:.2f}s",
         flush=True,
     )
 
     if not passed_rows:
-        print_diagnostics(html_text, total_tr, sample_trs, sample_col0)
+        print(f"• Các đơn vị tìm thấy ở cột 0 (tối đa 20): {sorted(sample_units)}", flush=True)
         raise RuntimeError("Không lọc được dòng dữ liệu nào của VNPT Thốt Nốt có TONGPS > 0.")
 
+    sample_row = passed_rows[0]
+    print(
+        f"• Mẫu dòng đạt đầu tiên: Đơn vị='{sample_row[COL_DONVI_INDEX]}' | "
+        f"THANHTOAN_ID={norm_id(sample_row[COL_THANHTOAN_ID_INDEX])} | "
+        f"TONGPS={sample_row[COL_TONGPS_INDEX]} | "
+        f"THUEBAO_ID={norm_id(sample_row[COL_THUEBAO_ID_INDEX])} | "
+        f"TONGNO={sample_row[COL_TONGNO_INDEX]!r} | "
+        f"TEN_NV_TC={sample_row[COL_TEN_NV_TC_INDEX]!r}",
+        flush=True,
+    )
     return passed_rows
 
 
@@ -337,10 +410,9 @@ def push_to_google_sheet(rows: list):
         for row in rows:
             if len(row) > COL_TEN_NV_TC_INDEX:
                 key = f"{norm_id(row[COL_THANHTOAN_ID_INDEX])}|{norm_id(row[COL_THUEBAO_ID_INDEX])}"
-                raw_no = row[COL_TONGNO_INDEX]
                 try:
-                    val_no = float(str(raw_no).replace(",", "").strip()) if raw_no not in (None, "") else 0.0
-                except ValueError:
+                    val_no = parse_to_float(row[COL_TONGNO_INDEX])
+                except (ValueError, TypeError):
                     val_no = 0.0
                 val_no = int(val_no) if val_no.is_integer() else val_no
                 val_nv = str(row[COL_TEN_NV_TC_INDEX] or "").strip()
@@ -377,11 +449,13 @@ def push_to_google_sheet(rows: list):
     print(f"=== [BƯỚC 4/4] Ghi đè toàn bộ {len(rows)} dòng vào Google Sheet ===", flush=True)
     for i in range(0, len(rows), CHUNK_SIZE):
         chunk = rows[i : i + CHUNK_SIZE]
+        max_cols = max(len(r) for r in chunk)
+        norm_chunk = [r + [""] * (max_cols - len(r)) for r in chunk]
         payload = {
             "secret": GAS_API_SECRET,
             "action": "full_overwrite",
             "clearFirst": (i == 0),
-            "rows": chunk,
+            "rows": norm_chunk,
         }
         resp = requests.post(GAS_WEBAPP_URL, json=payload, timeout=180)
         resp.raise_for_status()
