@@ -1,44 +1,71 @@
 import os
-import json
-import time
 import re
+import time
+import html
 import requests
 
-# Đọc cấu hình từ biến môi trường (GitHub Secrets / Workflow inputs)
-GAS_WEBAPP_URL = os.environ["GAS_WEBAPP_URL"].strip()
-GAS_API_SECRET = os.environ["GAS_API_SECRET"].strip()
+# ================= CẤU HÌNH TỪ GITHUB SECRETS / ENV =================
+GAS_WEBAPP_URL = os.environ.get("GAS_WEBAPP_URL", "").strip()
+GAS_API_SECRET = os.environ.get("GAS_API_SECRET", "").strip()
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-BAOCAO_ID = "42463"
-VPHANVUNG_ID = "13"
-VPHANVUNG_TEXT = "Tp Cần Thơ"
-
-# Kỳ hóa đơn: mặc định 20261101 (11/2026 - Chu ky 01), có thể truyền động khi chạy tay
 VKYHOADON = os.environ.get("VKYHOADON", "20261101").strip()
-VKYHOADON_HT = os.environ.get("VKYHOADON_HT", VKYHOADON).strip()
+VKYHOADON_HT = os.environ.get("VKYHOADON_HT", "20261101").strip()
+SYNC_MODE = os.environ.get("SYNC_MODE", "sync_tongno").strip()
 
-FILTER_DON_VI = "VNPT Thốt Nốt"
-COL_DON_VI_INDEX = 0
-COL_TONGPS_INDEX = 10
-NUM_COLUMNS = 30
+# Vị trí cột (0-based) trong báo cáo 42463
 COL_THANHTOAN_ID_INDEX = 1   # Cột B
+COL_TONGPS_INDEX = 10        # Cột K
 COL_THUEBAO_ID_INDEX = 20    # Cột U
 COL_TONGNO_INDEX = 23        # Cột X
 COL_TEN_NV_TC_INDEX = 26     # Cột AA
-SYNC_MODE = os.environ.get("SYNC_MODE", "sync_tongno").strip()  # 'sync_tongno' hoặc 'full_overwrite'
-CHUNK_SIZE = 3000  # Số dòng gửi mỗi lần về Google Sheet
+
+CHUNK_SIZE = 2000
 
 
-def format_ky_text(ky_str: str) -> str:
-    """Chuyển '20261101' -> '11/2026 - Chu ky 01'"""
-    yyyy = ky_str[:4]
-    mm = ky_str[4:6]
-    ck = ky_str[6:8]
-    return f"{mm}/{yyyy} - Chu ky {ck}"
+def norm_id(val) -> str:
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    return s
+
+
+def send_telegram_alert(error_msg: str):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    run_url = f"https://github.com/{repo}/actions/runs/{run_id}" if (repo and run_id) else ""
+
+    text = (
+        f"🚨 <b>LỖI ĐỒNG BỘ CƯỚC ONEBSS (42463)</b>\n"
+        f"• Chế độ: <code>{SYNC_MODE}</code> | Kỳ: <code>{VKYHOADON}</code>\n"
+        f"• Chi tiết lỗi:\n<pre>{html.escape(str(error_msg)[:1500])}</pre>"
+    )
+    if run_url:
+        text += f"\n🔗 <a href='{run_url}'>Xem chi tiết log trên GitHub Actions</a>"
+
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+    except Exception as ex:
+        print(f"Không gửi được cảnh báo Telegram: {ex}", flush=True)
 
 
 def get_onebss_token(max_retries: int = 2) -> str:
     for attempt in range(1, max_retries + 1):
-        print(f"=== [BƯỚC 1/4] Gọi Apps Script đăng nhập OneBSS & lấy OTP (Lần {attempt}/{max_retries}) ===")
+        print(f"=== [BƯỚC 1/4] Gọi Apps Script đăng nhập OneBSS & lấy OTP (Lần {attempt}/{max_retries}) ===", flush=True)
         t0 = time.time()
         resp = requests.get(
             GAS_WEBAPP_URL,
@@ -46,162 +73,123 @@ def get_onebss_token(max_retries: int = 2) -> str:
             timeout=300,
         )
         resp.raise_for_status()
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError:
+            raise RuntimeError(f"Apps Script get_token không trả về JSON: {resp.text[:400]}")
+
         if data.get("ok") and data.get("token"):
-            print(f"Đã lấy Access Token thành công trong {time.time() - t0:.1f}s.")
-            return data["token"].strip()
-        print(f"Cảnh báo lần {attempt}: {data.get('error')}")
+            print(f"Đã lấy Access Token thành công trong {time.time() - t0:.1f}s.", flush=True)
+            return data["token"]
+
+        err = data.get("error", "Không rõ lỗi")
+        print(f"Cảnh báo lần {attempt}: {err}", flush=True)
         if attempt < max_retries:
-            print("Đợi 10 giây rồi thử xin lại OTP mới...")
+            print("Đợi 10 giây rồi thử xin lại OTP mới...", flush=True)
             time.sleep(10)
+
     raise RuntimeError(f"Không lấy được token từ Apps Script sau {max_retries} lần thử.")
 
 
-def download_gridviewer_html(token: str) -> str:
+def download_report_42463(token: str) -> str:
     print("=== [BƯỚC 2/4] Tải trọn vẹn báo cáo 42463 từ GridViewer.aspx ===", flush=True)
-    t0 = time.time()
     session = requests.Session()
-    ua = (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.7103.48 Safari/537.36"
-    )
-    session.headers.update({"User-Agent": ua})
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Authorization": f"Bearer {token}",
+    }
 
-    # 2A. Khởi tạo phiên để lấy cookie ASP.NET_SessionId
-    init_url = f"https://report-onebss.vnpt.vn/?baocao_id={BAOCAO_ID}&token={token}"
+    init_url = "https://onebss.vnpt.vn/baocao/GridViewer.aspx"
     print("Đang kết nối khởi tạo phiên (Init Session)...", flush=True)
-    r_init = session.get(init_url, timeout=(30, 60))
-    r_init.raise_for_status()
+    r_init = session.get(init_url, headers=headers, timeout=60)
     print(f"[Init Session] HTTP {r_init.status_code} | Cookies: {list(session.cookies.keys())}", flush=True)
 
-    # 2B. Tải GridViewer.aspx theo luồng (stream) để thấy tiến độ từng 10 MB
     params = {
-        "baocao_id": BAOCAO_ID,
-        "vphanvung_id": VPHANVUNG_ID,
-        "vphanvung_id_text": VPHANVUNG_TEXT,
+        "baocao_id": "42463",
         "vkyhoadon": VKYHOADON,
-        "vkyhoadon_text": format_ky_text(VKYHOADON),
         "vkyhoadon_ht": VKYHOADON_HT,
-        "vkyhoadon_ht_text": format_ky_text(VKYHOADON_HT),
+        "token": token,
     }
-    grid_url = "https://report-onebss.vnpt.vn/GridViewer.aspx"
-    print("Đang gửi yêu cầu tải GridViewer.aspx (chờ server xuất dữ liệu)...", flush=True)
 
+    print("Đang gửi yêu cầu tải GridViewer.aspx (chờ server xuất dữ liệu)...", flush=True)
+    t0 = time.time()
     chunks = []
     downloaded = 0
     next_log_mb = 10
 
-    with session.get(
-        grid_url,
-        params=params,
-        headers={
-            "Referer": init_url,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.6,en;q=0.5",
-        },
-        timeout=(30, 300),
-        stream=True,
-    ) as r_grid:
-        r_grid.raise_for_status()
-        print(f"[GridViewer] Server đã phản hồi HTTP {r_grid.status_code} sau {time.time() - t0:.1f}s. Bắt đầu tải dữ liệu...", flush=True)
-        for chunk in r_grid.iter_content(chunk_size=1024 * 1024):
+    with session.get(init_url, params=params, headers=headers, stream=True, timeout=300) as r:
+        r.raise_for_status()
+        print(f"[GridViewer] Server đã phản hồi HTTP {r.status_code} sau {time.time() - t0:.1f}s. Bắt đầu tải dữ liệu...", flush=True)
+        for chunk in r.iter_content(chunk_size=1024 * 256):
             if chunk:
                 chunks.append(chunk)
                 downloaded += len(chunk)
                 mb = downloaded / (1024 * 1024)
                 if mb >= next_log_mb:
-                    print(f"  -> Đã tải {mb:.1f} MB ({time.time() - t0:.1f}s)...", flush=True)
+                    print(f"  -> Đã tải {next_log_mb:.1f} MB ({time.time() - t0:.1f}s)...", flush=True)
                     next_log_mb += 10
 
     raw_bytes = b"".join(chunks)
-    html = raw_bytes.decode("utf-8", errors="replace")
-    size_mb = len(raw_bytes) / (1024 * 1024)
-    has_end_html = "</html>" in html[-500:].lower()
-    print(
-        f"[GridViewer] Tải xong {size_mb:.2f} MB trong {time.time() - t0:.1f}s | Đủ file (</html>): {has_end_html}",
-        flush=True,
-    )
-    return html
+    text = raw_bytes.decode("utf-8", errors="replace")
+    has_end = "</html>" in text[-5000:].lower()
+    total_mb = len(raw_bytes) / (1024 * 1024)
+    print(f"[GridViewer] Tải xong {total_mb:.2f} MB trong {time.time() - t0:.1f}s | Đủ file (</html>): {has_end}", flush=True)
 
-def parse_and_filter_rows(html: str) -> list:
-    print("=== [BƯỚC 3/4] Lọc dữ liệu VNPT Thốt Nốt & TONGPS > 0 ===")
+    if not has_end or total_mb < 1.0:
+        raise RuntimeError(f"File báo cáo 42463 tải về không đầy đủ ({total_mb:.2f} MB, has_end={has_end}).")
+
+    return text
+
+
+def parse_and_filter(html_text: str) -> list:
+    print("=== [BƯỚC 3/4] Lọc dữ liệu VNPT Thốt Nốt & TONGPS > 0 ===", flush=True)
     t0 = time.time()
-    target_lower = FILTER_DON_VI.lower()
-    html_lower = html.lower()
+    tr_pattern = re.compile(r"<tr[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
+    td_pattern = re.compile(r"<td[^>]*>(.*?)</td>", re.IGNORECASE | re.DOTALL)
+    tag_strip = re.compile(r"<[^>]+>")
 
-    filtered_rows = []
-    total_matched = 0
-    skipped_tongps = 0
-    parse_errors = 0
+    total_thotnot = 0
+    passed_rows = []
+    skipped_zero = 0
+    parse_err = 0
 
-    pos = 0
-    while True:
-        pos = html_lower.find(target_lower, pos)
-        if pos == -1:
-            break
+    for tr_match in tr_pattern.finditer(html_text):
+        tr_html = tr_match.group(1)
+        if "VNPT Thốt Nốt" not in tr_html:
+            continue
+        total_thotnot += 1
 
-        open_bracket = html.rfind("[", max(0, pos - 10), pos)
-        if open_bracket == -1:
-            pos += len(target_lower)
+        cells = [
+            html.unescape(tag_strip.sub("", td)).strip()
+            for td in td_pattern.findall(tr_html)
+        ]
+        if len(cells) <= COL_TEN_NV_TC_INDEX:
+            parse_err += 1
             continue
 
-        end_idx = html.find("],[", pos)
-        if end_idx == -1:
-            end_idx = html.find("]]", pos)
-        if end_idx == -1:
-            end_idx = html.find("]", pos)
-        if end_idx == -1:
-            break
-
-        total_matched += 1
-        snippet = html[open_bracket : end_idx + 1]
-
-        arr = None
         try:
-            arr = json.loads(snippet)
-        except json.JSONDecodeError:
-            try:
-                cleaned = re.sub(r"[\r\n\t]+", " ", snippet)
-                arr = json.loads(cleaned)
-            except json.JSONDecodeError:
-                parse_errors += 1
+            tongps_str = cells[COL_TONGPS_INDEX].replace(",", "").strip()
+            tongps_val = float(tongps_str) if tongps_str else 0.0
+        except ValueError:
+            parse_err += 1
+            continue
 
-        if isinstance(arr, list) and len(arr) > COL_TONGPS_INDEX:
-            ten_dv = str(arr[COL_DON_VI_INDEX] or "").strip().lower()
-            raw_tongps = arr[COL_TONGPS_INDEX]
-            try:
-                tongps = float(str(raw_tongps).replace(",", "").strip()) if raw_tongps is not None else 0.0
-            except ValueError:
-                tongps = 0.0
-
-            if ten_dv == target_lower:
-                if tongps > 0:
-                    clean_row = [
-                        "" if v is None else v
-                        for v in arr[:NUM_COLUMNS]
-                    ]
-                    filtered_rows.append(clean_row)
-                else:
-                    skipped_tongps += 1
-
-        pos = end_idx + 1
+        if tongps_val > 0:
+            passed_rows.append(cells)
+        else:
+            skipped_zero += 1
 
     print(
-        f"[THỐNG KÊ] Tổng dòng '{FILTER_DON_VI}': {total_matched} | "
-        f"Đạt (TONGPS > 0): {len(filtered_rows)} | "
-        f"Loại (TONGPS <= 0): {skipped_tongps} | "
-        f"Lỗi parse: {parse_errors} | Thời gian lọc: {time.time() - t0:.2f}s"
+        f"[THỐNG KÊ] Tổng dòng 'VNPT Thốt Nốt': {total_thotnot} | "
+        f"Đạt (TONGPS > 0): {len(passed_rows)} | Loại (TONGPS <= 0): {skipped_zero} | "
+        f"Lỗi parse: {parse_err} | Thời gian lọc: {time.time() - t0:.2f}s",
+        flush=True,
     )
-    return filtered_rows
 
+    if not passed_rows:
+        raise RuntimeError("Không lọc được dòng dữ liệu nào của VNPT Thốt Nốt có TONGPS > 0.")
 
-def norm_id(val) -> str:
-    if val is None:
-        return ""
-    if isinstance(val, float) and val.is_integer():
-        return str(int(val))
-    s = str(val).strip()
-    return s[:-2] if s.endswith(".0") else s
+    return passed_rows
 
 
 def push_to_google_sheet(rows: list):
@@ -236,6 +224,7 @@ def push_to_google_sheet(rows: list):
             )
         if not res_json.get("ok"):
             raise RuntimeError(f"Lỗi cập nhật: {res_json}")
+
         print(
             f"  -> KẾT QUẢ CẬP NHẬT: "
             f"Đổi TONGNO: {res_json.get('updatedNo')} dòng | "
@@ -245,45 +234,41 @@ def push_to_google_sheet(rows: list):
             flush=True,
         )
         return
-    # Chế độ full_overwrite (dùng khi sang kỳ hóa đơn mới)
-    print(f"=== [BƯỚC 4/4] Ghi đè toàn bộ {len(rows)} dòng (mỗi đợt {CHUNK_SIZE} dòng) ===", flush=True)
-    if not rows:
-        resp = requests.post(
-            GAS_WEBAPP_URL,
-            json={"secret": GAS_API_SECRET, "clearFirst": True, "rows": []},
-            timeout=120,
-        )
-        resp.raise_for_status()
-        print("Không có dòng nào đạt điều kiện. Đã xóa dữ liệu cũ.", flush=True)
-        return
 
-    total_chunks = (len(rows) + CHUNK_SIZE - 1) // CHUNK_SIZE
+    # --- CHẾ ĐỘ FULL OVERWRITE (ĐẦU KỲ CƯỚC MỚI) ---
+    print(f"=== [BƯỚC 4/4] Ghi đè toàn bộ {len(rows)} dòng vào Google Sheet ===", flush=True)
     for i in range(0, len(rows), CHUNK_SIZE):
         chunk = rows[i : i + CHUNK_SIZE]
-        chunk_idx = i // CHUNK_SIZE + 1
         payload = {
             "secret": GAS_API_SECRET,
+            "action": "full_overwrite",
             "clearFirst": (i == 0),
             "rows": chunk,
         }
         resp = requests.post(GAS_WEBAPP_URL, json=payload, timeout=180)
         resp.raise_for_status()
-        res_json = resp.json()
+        try:
+            res_json = resp.json()
+        except ValueError:
+            raise RuntimeError(f"Apps Script lỗi chunk {i}: {resp.text[:400]}")
         if not res_json.get("ok"):
-            raise RuntimeError(f"Lỗi ghi đợt {chunk_idx}/{total_chunks}: {res_json}")
-        print(
-            f"  -> Đợt {chunk_idx}/{total_chunks}: đã ghi {res_json.get('written')} dòng "
-            f"(Tổng hiện tại trên Sheet: {res_json.get('totalRowsNow')})",
-            flush=True,
-        )
+            raise RuntimeError(f"Lỗi ghi chunk {i}: {res_json}")
+        print(f"  -> Đã ghi {min(i + CHUNK_SIZE, len(rows))}/{len(rows)} dòng...", flush=True)
+
 
 def main():
+    if not GAS_WEBAPP_URL or not GAS_API_SECRET:
+        raise RuntimeError("Thiếu biến môi trường GAS_WEBAPP_URL hoặc GAS_API_SECRET.")
     token = get_onebss_token()
-    html = download_gridviewer_html(token)
-    rows = parse_and_filter_rows(html)
+    html_text = download_report_42463(token)
+    rows = parse_and_filter(html_text)
     push_to_google_sheet(rows)
-    print("=== HOÀN TẤT TOÀN BỘ QUY TRÌNH ===")
+    print("=== HOÀN TẤT TOÀN BỘ QUY TRÌNH ===", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        send_telegram_alert(str(e))
+        raise
