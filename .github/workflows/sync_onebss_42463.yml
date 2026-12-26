@@ -47,8 +47,6 @@ jobs:
         env:
           GAS_WEBAPP_URL: ${{ secrets.GAS_WEBAPP_URL }}
           GAS_API_SECRET: ${{ secrets.GAS_API_SECRET }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           VKYHOADON: ${{ github.event.inputs.vkyhoadon || '20261101' }}
           VKYHOADON_HT: ${{ github.event.inputs.vkyhoadon_ht || '20261101' }}
           SYNC_MODE: ${{ github.event.inputs.sync_mode || 'sync_tongno' }}
