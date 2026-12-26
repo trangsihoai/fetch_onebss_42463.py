@@ -2,6 +2,7 @@ import os
 import re
 import time
 import html
+import unicodedata
 import requests
 
 # ================= CẤU HÌNH TỪ GITHUB SECRETS / ENV =================
@@ -34,6 +35,52 @@ def norm_id(val) -> str:
     if s.endswith(".0"):
         s = s[:-2]
     return s
+
+
+def norm_text(s: str) -> str:
+    """Chuẩn hóa bỏ dấu, bỏ khoảng trắng thừa/NBSP, chuyển chữ thường để so khớp an toàn."""
+    s = unicodedata.normalize("NFD", s)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.replace("đ", "d").replace("Đ", "D")
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def mask_sensitive(text: str) -> str:
+    s = re.sub(r"token=[^&\s\"']+", "token=***", str(text), flags=re.IGNORECASE)
+    s = re.sub(r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+", "***JWT***", s)
+    return s
+
+
+def decode_html_bytes(raw_bytes: bytes, content_type: str) -> tuple[str, str]:
+    candidates = []
+    if content_type:
+        m = re.search(r"charset=([^\s;\"']+)", content_type, re.IGNORECASE)
+        if m:
+            candidates.append(m.group(1).strip().lower())
+
+    head_latin = raw_bytes[:4096].decode("latin-1", errors="ignore")
+    m_meta = re.search(r"<meta[^>]+charset=[\"']?([^\s\"'/>;]+)", head_latin, re.IGNORECASE)
+    if m_meta:
+        candidates.append(m_meta.group(1).strip().lower())
+
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        candidates.insert(0, "utf-8-sig")
+    elif raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        candidates.insert(0, "utf-16")
+
+    for enc in candidates:
+        try:
+            return raw_bytes.decode(enc), enc
+        except (LookupError, UnicodeDecodeError):
+            continue
+
+    try:
+        return raw_bytes.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        try:
+            return raw_bytes.decode("windows-1258"), "windows-1258"
+        except UnicodeDecodeError:
+            return raw_bytes.decode("utf-8", errors="replace"), "utf-8(replace)"
 
 
 def format_ky_text(ky: str) -> str:
@@ -120,9 +167,13 @@ def download_report_42463(token: str, max_retries: int = 2) -> str:
 
             with session.get(grid_url, params=params, stream=True, timeout=(30, 600)) as r:
                 r.raise_for_status()
+                content_type = r.headers.get("Content-Type", "")
+                content_encoding = r.headers.get("Content-Encoding", "")
+                content_length = r.headers.get("Content-Length", "")
                 print(
-                    f"[GridViewer] Server đã phản hồi HTTP {r.status_code} sau {time.time() - t0:.1f}s. "
-                    f"Bắt đầu tải dữ liệu...",
+                    f"[GridViewer] HTTP {r.status_code} sau {time.time() - t0:.1f}s | "
+                    f"Content-Type: {content_type} | Content-Encoding: {content_encoding} | "
+                    f"Content-Length: {content_length} | URL: {mask_sensitive(r.url)}",
                     flush=True,
                 )
                 for chunk in r.iter_content(chunk_size=1024 * 256):
@@ -135,17 +186,17 @@ def download_report_42463(token: str, max_retries: int = 2) -> str:
                             next_log_mb += 10
 
             raw_bytes = b"".join(chunks)
-            text = raw_bytes.decode("utf-8", errors="replace")
+            text, used_enc = decode_html_bytes(raw_bytes, content_type)
             has_end = "</html>" in text[-5000:].lower()
             total_mb = len(raw_bytes) / (1024 * 1024)
             print(
                 f"[GridViewer] Tải xong {total_mb:.2f} MB trong {time.time() - t0:.1f}s | "
-                f"Đủ file (</html>): {has_end}",
+                f"Encoding: {used_enc} | Đủ file (</html>): {has_end}",
                 flush=True,
             )
 
             if not has_end or total_mb < 1.0:
-                snippet = re.sub(r"\s+", " ", text[:300]).strip()
+                snippet = mask_sensitive(re.sub(r"\s+", " ", text[:300]).strip())
                 raise RuntimeError(
                     f"File báo cáo {BAOCAO_ID} tải về không đầy đủ "
                     f"({total_mb:.2f} MB, has_end={has_end}). Trích đầu file: {snippet}"
@@ -162,6 +213,39 @@ def download_report_42463(token: str, max_retries: int = 2) -> str:
                 raise
 
 
+def print_diagnostics(html_text: str, total_tr: int, sample_trs: list, sample_col0: list):
+    print("=== [CHẨN ĐOÁN CẤU TRÚC FILE HTML TẢI VỀ] ===", flush=True)
+    low = html_text.lower()
+    keywords = [
+        "<tr", "</tr>", "<td", "</td>", "<script", "&lt;tr",
+        "__viewstate", "vnpt", "thốt", "thot", "&#7889;", "&#7888;",
+        "&#x1ed1;", "&ocirc;", "cần thơ", "can tho", "tongps", "ten_nv_tc",
+    ]
+    counts = {k: low.count(k) for k in keywords}
+    print(f"• Độ dài HTML: {len(html_text):,} ký tự | Số <tr>...</tr> khớp regex: {total_tr}", flush=True)
+    print(f"• Tần suất từ khóa: {counts}", flush=True)
+
+    head_snip = mask_sensitive(re.sub(r"\s+", " ", html_text[:500]).strip())
+    tail_snip = mask_sensitive(re.sub(r"\s+", " ", html_text[-500:]).strip())
+    print(f"• 500 ký tự đầu: {head_snip}", flush=True)
+    print(f"• 500 ký tự cuối: {tail_snip}", flush=True)
+
+    for probe in ["thốt", "thot", "&#7889;", "&#7888;", "&#x1ed1;", "tongps", "ten_nv_tc"]:
+        idx = low.find(probe)
+        if idx != -1:
+            start = max(0, idx - 120)
+            end = min(len(html_text), idx + 220)
+            around = mask_sensitive(re.sub(r"\s+", " ", html_text[start:end]).strip())
+            print(f"• Vị trí đầu tiên '{probe}' (@{idx}): {around}", flush=True)
+
+    if sample_trs:
+        for i, s in enumerate(sample_trs, 1):
+            print(f"• Mẫu <tr> #{i}: {mask_sensitive(s[:260])}", flush=True)
+    if sample_col0:
+        print(f"• Mẫu giá trị cột 0 (tối đa 15 đơn vị): {sample_col0}", flush=True)
+    print("=== [HẾT CHẨN ĐOÁN] ===", flush=True)
+
+
 def parse_and_filter(html_text: str) -> list:
     print("=== [BƯỚC 3/4] Lọc dữ liệu VNPT Thốt Nốt & TONGPS > 0 ===", flush=True)
     t0 = time.time()
@@ -169,19 +253,51 @@ def parse_and_filter(html_text: str) -> list:
     td_pattern = re.compile(r"<td[^>]*>(.*?)</td>", re.IGNORECASE | re.DOTALL)
     tag_strip = re.compile(r"<[^>]+>")
 
+    total_tr = 0
     total_thotnot = 0
     passed_rows = []
     skipped_zero = 0
     parse_err = 0
 
+    sample_trs = []
+    sample_col0_seen = set()
+    sample_col0 = []
+
     for tr_match in tr_pattern.finditer(html_text):
+        total_tr += 1
         tr_html = tr_match.group(1)
-        if "VNPT Thốt Nốt" not in tr_html:
+
+        if len(sample_trs) < 3:
+            sample_trs.append(re.sub(r"\s+", " ", html.unescape(tag_strip.sub(" ", tr_html))).strip())
+
+        tr_low = tr_html.lower()
+        maybe_thotnot = (
+            "thốt" in tr_low
+            or "thot" in tr_low
+            or "o\u0302" in tr_low
+            or "&#7889;" in tr_low
+            or "&#7888;" in tr_low
+            or "&#x1ed1;" in tr_low
+            or "&#x1ed0;" in tr_low
+            or "&ocirc;" in tr_low
+        )
+        if not maybe_thotnot:
+            if len(sample_col0) < 15 and total_tr <= 5000:
+                tds = td_pattern.findall(tr_html)
+                if len(tds) > COL_TEN_NV_TC_INDEX:
+                    c0 = html.unescape(tag_strip.sub("", tds[0])).replace("\xa0", " ").strip()
+                    if c0 and c0 not in sample_col0_seen:
+                        sample_col0_seen.add(c0)
+                        sample_col0.append(c0)
+            continue
+
+        row_norm = norm_text(html.unescape(tag_strip.sub(" ", tr_html)))
+        if "vnpt thot not" not in row_norm:
             continue
         total_thotnot += 1
 
         cells = [
-            html.unescape(tag_strip.sub("", td)).strip()
+            html.unescape(tag_strip.sub("", td)).replace("\xa0", " ").strip()
             for td in td_pattern.findall(tr_html)
         ]
         if len(cells) <= COL_TEN_NV_TC_INDEX:
@@ -201,13 +317,14 @@ def parse_and_filter(html_text: str) -> list:
             skipped_zero += 1
 
     print(
-        f"[THỐNG KÊ] Tổng dòng 'VNPT Thốt Nốt': {total_thotnot} | "
+        f"[THỐNG KÊ] Tổng <tr>: {total_tr} | Tổng dòng 'VNPT Thốt Nốt': {total_thotnot} | "
         f"Đạt (TONGPS > 0): {len(passed_rows)} | Loại (TONGPS <= 0): {skipped_zero} | "
         f"Lỗi parse: {parse_err} | Thời gian lọc: {time.time() - t0:.2f}s",
         flush=True,
     )
 
     if not passed_rows:
+        print_diagnostics(html_text, total_tr, sample_trs, sample_col0)
         raise RuntimeError("Không lọc được dòng dữ liệu nào của VNPT Thốt Nốt có TONGPS > 0.")
 
     return passed_rows
